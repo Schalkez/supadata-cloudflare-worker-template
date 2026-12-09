@@ -1,0 +1,33 @@
+{
+  "name": "supadata-cloudflare-worker-template",
+  "version": "1.0.0",
+  "description": "Cloudflare Workers + Hono + @supadata/js starter template for edge-cached YouTube transcript extraction.",
+  "type": "module",
+  "main": "dist/src/worker.js",
+  "types": "dist/src/worker.d.ts",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "check": "npm run typecheck && npm test"
+  },
+  "keywords": [
+    "supadata",
+    "cloudflare-workers",
+    "hono",
+    "youtube",
+    "transcript",
+    "kv-cache",
+    "typescript"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@supadata/js": "^1.4.0",
+    "hono": "^4.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.10",
+    "typescript": "^5.7.3"
+  }
+}
