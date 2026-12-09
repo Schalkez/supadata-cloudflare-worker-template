@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Edge-Caching YouTube Transcripts on Cloudflare Workers with Hono, KV, and @supadata/js</title>
+    <meta
+      name="description"
+      content="Learn how to pair Cloudflare Workers, Hono, KV caching, canonical YouTube URL keys, and @supadata/js to cut transcript API credits and handle errors gracefully at the edge."
+    />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f7f9;
+        --surface: #ffffff;
+        --ink: #171c22;
+        --muted: #56616e;
+        --line: #dfe4ea;
+        --accent: #0f62fe;
+        --code-bg: #161b22;
+        --code-ink: #e6edf3;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f1318;
+          --surface: #161b22;
+          --ink: #e8edf3;
+          --muted: #98a4b3;
+          --line: #29313d;
+          --accent: #6ea8fe;
+          --code-bg: #0b0e14;
+          --code-ink: #e6edf3;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.7;
+        background: var(--bg);
+        color: var(--ink);
+        padding: 2rem 1rem 4rem;
+      }
+      main {
+        max-width: 780px;
+        margin: 0 auto;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 2.25rem 2rem;
+      }
+      h1,
+      h2 {
+        line-height: 1.3;
+        letter-spacing: -0.015em;
+      }
+      h1 {
+        font-size: 1.95rem;
+        margin-top: 0;
+      }
+      h2 {
+        font-size: 1.35rem;
+        margin-top: 2.25rem;
+        padding-top: 1.25rem;
+        border-top: 1px solid var(--line);
+      }
+      a {
+        color: var(--accent);
+      }
+      blockquote {
+        margin: 1.25rem 0;
+        padding: 0.85rem 1rem;
+        border-left: 3px solid var(--accent);
+        background: color-mix(in srgb, var(--accent) 8%, transparent);
+        border-radius: 6px;
+        color: var(--muted);
+        font-size: 0.95rem;
+      }
+      pre {
+        background: var(--code-bg);
+        color: var(--code-ink);
+        padding: 1rem 1.15rem;
+        border-radius: 8px;
+        overflow-x: auto;
+        font-size: 0.88rem;
+        line-height: 1.55;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      :not(pre) > code {
+        background: color-mix(in srgb, var(--line) 55%, transparent);
+        padding: 0.12rem 0.35rem;
+        border-radius: 4px;
+        font-size: 0.9em;
+      }
+      footer {
+        margin-top: 2.5rem;
+        padding-top: 1.25rem;
+        border-top: 1px solid var(--line);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        font-size: 0.9rem;
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <article>
+        <h1>Edge-Caching YouTube Transcripts on Cloudflare Workers with Hono, KV, and <code>@supadata/js</code></h1>
+
+        <blockquote>
+          <em>
+            Disclosure: Links to Supadata in this article include my personal referral link (<a
+              href="https://supadata.ai/r/P163KRWS"
+              rel="sponsored noopener noreferrer"
+              target="_blank"
+              >https://supadata.ai/r/P163KRWS</a
+            >). If you register through it or if this tutorial qualifies for Supadata's developer
+            rewards program, I may earn API credits that support caption extraction in Washicho.
+          </em>
+        </blockquote>
+
+        <p>
+          When learners share popular language-study clips, dozens of requests can target the exact
+          same YouTube video under slightly different URLs — <code>youtu.be/ID</code>,
+          <code>youtube.com/watch?v=ID&amp;t=30s</code>, or <code>youtube.com/shorts/ID</code>. If
+          every API call hits an upstream transcript provider uncached, you burn duplicate credits
+          and add unnecessary latency.
+        </p>
+
+        <p>
+          While building the 2-tier transcript architecture for
+          <a href="https://washicho.com">Washicho</a> (our Japanese shadowing and dictation studio on
+          Cloudflare Workers), adding an edge KV cache with canonical URL keys reduced duplicate
+          upstream calls to zero while keeping latency under 20 ms on cache hits. In this tutorial,
+          you will build a reusable Cloudflare Worker API using <strong>Hono</strong>,
+          <strong>Cloudflare KV</strong>, and
+          <a href="https://supadata.ai/r/P163KRWS" rel="sponsored noopener noreferrer" target="_blank"
+            ><strong>Supadata</strong></a
+          >
+          (<code>@supadata/js</code>).
+        </p>
+
+        <h2>Step 1: Design Canonical Cache Keys Before Calling the API</h2>
+
+        <p>
+          Caching by raw URL strings misses obvious duplicates whenever tracking query parameters
+          like <code>?si=</code> or timestamp parameters like <code>&amp;t=45s</code> differ. Extract
+          the 11-character YouTube video ID first and build a deterministic key combining
+          <code>(videoId, lang, mode)</code>:
+        </p>
+
+        <pre><code>export type TranscriptMode = "native" | "auto" | "generate";
+
+const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+
+export function extractYoutubeVideoId(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.replace(/^www\./i, "").toLowerCase();
+    if (host === "youtu.be") {
+      const id = parsed.pathname.split("/").filter(Boolean)[0] ?? "";
+      return YOUTUBE_ID_RE.test(id) ? id : null;
+    }
+    if (host === "youtube.com" || host === "m.youtube.com" || host === "music.youtube.com") {
+      if (parsed.pathname === "/watch") {
+        const id = parsed.searchParams.get("v") ?? "";
+        return YOUTUBE_ID_RE.test(id) ? id : null;
+      }
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      if (parts.length &gt;= 2 &amp;&amp; ["shorts", "embed", "live"].includes(parts[0] ?? "")) {
+        const id = parts[1] ?? "";
+        return YOUTUBE_ID_RE.test(id) ? id : null;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function buildCacheKey(rawUrl: string, lang: string, mode: TranscriptMode): string {
+  const id = extractYoutubeVideoId(rawUrl);
+  const subject = id ? `yt:${id}` : `url:${encodeURIComponent(rawUrl.trim())}`;
+  const safeLang = (lang.trim().toLowerCase() || "auto").slice(0, 16);
+  return `transcript:v1:${subject}:${safeLang}:${mode}`;
+}</code></pre>
+
+        <h2>Step 2: Map <code>SupadataError</code> Codes to Clean HTTP Responses</h2>
+
+        <p>
+          Instead of leaking raw stack traces from an edge worker, translate
+          <code>SupadataError</code> error codes into predictable HTTP statuses so your frontend can
+          guide users cleanly (for example, prompting them to drop in a manual <code>.srt</code>
+          file when a video returns <code>transcript-unavailable</code>):
+        </p>
+
+        <pre><code>import { SupadataError } from "@supadata/js";
+
+export class ApiError extends Error {
+  readonly status: 400 | 404 | 422 | 429 | 502;
+  readonly code: string;
+
+  constructor(status: 400 | 404 | 422 | 429 | 502, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function mapUpstreamError(err: unknown): ApiError {
+  if (err instanceof ApiError) return err;
+  if (err instanceof SupadataError) {
+    if (err.error === "not-found" || err.error === "transcript-unavailable") {
+      return new ApiError(404, err.error, err.message);
+    }
+    if (err.error === "invalid-request") {
+      return new ApiError(400, err.error, err.message);
+    }
+    if (err.error === "limit-exceeded" || err.error === "unauthorized") {
+      return new ApiError(429, err.error, err.message);
+    }
+    return new ApiError(502, err.error, err.message);
+  }
+  return new ApiError(502, "upstream_error", err instanceof Error ? err.message : "Unknown failure");
+}</code></pre>
+
+        <h2>Step 3: Wire Hono + Cloudflare KV + <code>@supadata/js</code></h2>
+
+        <p>
+          In your Hono route handler, check Cloudflare KV first, guard language matches when using
+          <code>mode: "native"</code>, persist normalized millisecond cues back to KV with an
+          expiration TTL, and attach an <code>X-Cache: HIT | MISS</code> header for easy
+          observability:
+        </p>
+
+        <pre><code>import { Hono } from "hono";
+import { Supadata } from "@supadata/js";
+
+interface KvStore {
+  get(key: string): Promise&lt;string | null&gt;;
+  put(key: string, value: string, opts?: { expirationTtl?: number }): Promise&lt;void&gt;;
+}
+
+interface Env {
+  SUPADATA_API_KEY?: string;
+  TRANSCRIPT_CACHE?: KvStore;
+}
+
+const app = new Hono&lt;{ Bindings: Env }&gt;();
+
+app.get("/api/transcript", async (c) =&gt; {
+  const url = c.req.query("url")?.trim() ?? "";
+  const lang = c.req.query("lang")?.trim() || "ja";
+  if (!url) {
+    return c.json({ ok: false, error: "missing_url" }, 400);
+  }
+
+  const key = buildCacheKey(url, lang, "native");
+  const cached = await c.env.TRANSCRIPT_CACHE?.get(key);
+  if (cached) {
+    c.header("X-Cache", "HIT");
+    return c.json({ ok: true, cache: "HIT", data: JSON.parse(cached) });
+  }
+
+  const apiKey = c.env.SUPADATA_API_KEY?.trim();
+  if (!apiKey) {
+    return c.json({ ok: false, error: "missing_api_key" }, 500);
+  }
+
+  const supadata = new Supadata({ apiKey });
+  try {
+    const result = await supadata.transcript({ url, lang, mode: "native", text: false });
+    if ("jobId" in result) {
+      return c.json({ ok: true, cache: "MISS", jobId: result.jobId }, 202);
+    }
+    await c.env.TRANSCRIPT_CACHE?.put(key, JSON.stringify(result), { expirationTtl: 86_400 });
+    c.header("X-Cache", "MISS");
+    return c.json({ ok: true, cache: "MISS", data: result });
+  } catch (err) {
+    const mapped = mapUpstreamError(err);
+    return c.json({ ok: false, error: mapped.code, message: mapped.message }, mapped.status);
+  }
+});
+
+export default app;</code></pre>
+
+        <h2>Key Edge Guardrails in Production</h2>
+
+        <ul>
+          <li>
+            <strong>Fail-open on cache errors:</strong> Wrap KV reads and writes in
+            <code>try/catch</code> so a transient KV issue falls back to Supadata instead of breaking
+            imports.
+          </li>
+          <li>
+            <strong>Validate returned languages:</strong> Compare base language tags
+            (<code>ja-JP</code> matches <code>ja</code>) before caching a <code>native</code> response
+            so wrong-language fallback tracks never poison your cache.
+          </li>
+          <li>
+            <strong>Use Wrangler secrets cleanly:</strong> Never store <code>SUPADATA_API_KEY</code>
+            inside <code>wrangler.jsonc</code>; upload it with
+            <code>npx wrangler secret put SUPADATA_API_KEY</code>.
+          </li>
+        </ul>
+
+        <h2>Full Open-Source Template</h2>
+
+        <ul>
+          <li>
+            Clone or inspect the full TypeScript template with unit tests and GitHub Actions CI at
+            <a href="https://github.com/Schalkez/supadata-cloudflare-worker-template"
+              >Schalkez/supadata-cloudflare-worker-template</a
+            >.
+          </li>
+          <li>
+            Create a free <a href="https://supadata.ai/r/P163KRWS" rel="sponsored noopener noreferrer" target="_blank">Supadata</a> account to test it live.
+          </li>
+          <li>
+            Try the production Japanese YouTube Shadowing &amp; Furigana studio on
+            <a href="https://washicho.com">Washicho</a>.
+          </li>
+        </ul>
+
+        <footer>
+          <span>MIT open-source starter template &amp; edge architecture walkthrough.</span>
+          <a href="https://supadata.ai/r/P163KRWS" rel="sponsored noopener noreferrer" target="_blank">
+            <img
+              src="https://supadata.ai/badge/powered-by-supadata-light-small.svg"
+              alt="Powered by Supadata"
+              width="193"
+              height="30"
+            />
+          </a>
+        </footer>
+      </article>
+    </main>
+  </body>
+</html>
